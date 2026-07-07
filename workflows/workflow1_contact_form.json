@@ -1,0 +1,260 @@
+{
+  "name": "Contact Form → Sheet → Welcome Email → Slack",
+  "nodes": [
+    {
+      "id": "trigger-webhook",
+      "name": "Contact Form Submitted",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [ -1200, 300 ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "contact-form",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "code-validate",
+      "name": "Validate Submission",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ -960, 300 ],
+      "parameters": {
+        "jsCode": "// Normalize + validate the incoming form payload.\n// In production this would read $json.body from the webhook;\n// here we fall back to static mock data so the workflow is testable standalone.\nconst mock = {\n  name: 'Amina Otieno',\n  email: 'amina.otieno@example.com',\n  message: 'Interested in your enterprise plan.'\n};\n\nconst input = ($json.body && Object.keys($json.body).length) ? $json.body : mock;\n\nconst errors = [];\nconst name = (input.name || '').trim();\nconst emailRaw = (input.email || '').trim();\nconst emailRegex = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\n\nif (!name) errors.push('Missing name');\nif (!emailRaw) errors.push('Missing email');\nelse if (!emailRegex.test(emailRaw)) errors.push('Malformed email: ' + emailRaw);\n\nreturn [{\n  json: {\n    name,\n    email: emailRaw.toLowerCase(),\n    message: input.message || '',\n    submittedAt: new Date().toISOString(),\n    isValid: errors.length === 0,\n    validationErrors: errors\n  }\n}];"
+      }
+    },
+    {
+      "id": "if-valid",
+      "name": "Is Submission Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [ -720, 300 ],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{$json.isValid}}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "code-log-invalid",
+      "name": "Log Invalid Submission",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ -480, 500 ],
+      "parameters": {
+        "jsCode": "return [{ json: { level: 'ERROR', stage: 'validation', reason: $json.validationErrors, payload: $json, loggedAt: new Date().toISOString() } }];"
+      }
+    },
+    {
+      "id": "slack-alert-invalid",
+      "name": "Mock: Slack Alert (Bad Submission)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ -240, 500 ],
+      "parameters": {
+        "jsCode": "// Simulated Slack post — replace with real Slack node + credentials in production.\nconsole.log('SLACK #form-errors:', `⚠️ Contact form submission failed validation: ${JSON.stringify($json.reason)}`);\nreturn [{ json: { ...$json, slackPosted: true, channel: '#form-errors' } }];"
+      }
+    },
+    {
+      "id": "code-mock-sheet-lookup",
+      "name": "Mock: Query Google Sheet",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ -480, 200 ],
+      "parameters": {
+        "jsCode": "// Static mock of the existing Google Sheet's contents.\nconst existingSheetRows = [\n  { name: 'Brian Mwangi', email: 'brian.mwangi@example.com' },\n  { name: 'Grace Wanjiru', email: 'grace.wanjiru@example.com' }\n];\n\nconst email = $json.email;\nconst existingRecord = existingSheetRows.find(r => r.email === email) || null;\n\nreturn [{\n  json: {\n    ...$json,\n    alreadyInSheet: !!existingRecord\n  }\n}];"
+      }
+    },
+    {
+      "id": "if-already-exists",
+      "name": "Already In Sheet?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [ -240, 200 ],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{$json.alreadyInSheet}}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "code-skip-duplicate",
+      "name": "Skip: Duplicate Contact",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 0, 380 ],
+      "parameters": {
+        "jsCode": "return [{ json: { ...$json, action: 'skipped_duplicate', note: 'Contact already exists in sheet — row not re-added, but still routed to welcome-email check in case the first welcome email previously failed.' } }];"
+      }
+    },
+    {
+      "id": "code-add-row",
+      "name": "Mock: Add Row to Sheet",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 0, 80 ],
+      "parameters": {
+        "onError": "continueErrorOutput",
+        "jsCode": "// Simulate an occasional write failure (e.g. Sheets API rate-limit / outage).\nconst simulatedFailureRate = 0.15;\nif (Math.random() < simulatedFailureRate) {\n  throw new Error('Mock Google Sheets API error: rate limit exceeded');\n}\n\nreturn [{\n  json: {\n    ...$json,\n    action: 'row_added',\n    sheetRow: { name: $json.name, email: $json.email, submittedAt: $json.submittedAt }\n  }\n}];"
+      }
+    },
+    {
+      "id": "code-log-sheet-failure",
+      "name": "Log Sheet Write Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 240, 260 ],
+      "parameters": {
+        "jsCode": "return [{ json: { ...$json, level: 'ERROR', stage: 'sheet_write', note: 'Will retry on next scheduled reconciliation pass; contact still gets welcome email + Slack post so they are not missed.' } }];"
+      }
+    },
+    {
+      "id": "merge-after-sheet",
+      "name": "Merge Sheet Branches",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [ 480, 200 ],
+      "parameters": { "mode": "chooseBranch", "output": "input1" }
+    },
+    {
+      "id": "code-send-welcome-email",
+      "name": "Mock: Send Welcome Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 720, 200 ],
+      "parameters": {
+        "onError": "continueErrorOutput",
+        "jsCode": "const simulatedFailureRate = 0.1;\nif (Math.random() < simulatedFailureRate) {\n  throw new Error('Mock email API error: SMTP timeout');\n}\n\nreturn [{\n  json: {\n    ...$json,\n    emailSent: true,\n    emailSubject: `Welcome, ${$json.name}!`\n  }\n}];"
+      }
+    },
+    {
+      "id": "code-log-email-failure",
+      "name": "Log Email Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 960, 380 ],
+      "parameters": {
+        "jsCode": "return [{ json: { ...$json, level: 'ERROR', stage: 'welcome_email', emailSent: false, note: 'Slack post still proceeds so the team knows to follow up manually.' } }];"
+      }
+    },
+    {
+      "id": "merge-after-email",
+      "name": "Merge Email Branches",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [ 1200, 200 ],
+      "parameters": { "mode": "chooseBranch", "output": "input1" }
+    },
+    {
+      "id": "code-post-slack",
+      "name": "Mock: Post to Team Slack",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 1440, 200 ],
+      "parameters": {
+        "onError": "continueErrorOutput",
+        "jsCode": "const simulatedFailureRate = 0.1;\nif (Math.random() < simulatedFailureRate) {\n  throw new Error('Mock Slack API error: channel_not_found');\n}\n\nconsole.log('SLACK #new-leads:', `New contact: ${$json.name} (${$json.email}) — sheet: ${$json.action}, email sent: ${!!$json.emailSent}`);\n\nreturn [{ json: { ...$json, slackPosted: true } }];"
+      }
+    },
+    {
+      "id": "code-log-slack-failure",
+      "name": "Log Slack Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 1680, 380 ],
+      "parameters": {
+        "jsCode": "return [{ json: { ...$json, level: 'ERROR', stage: 'slack_post', slackPosted: false, note: 'Core sheet/email steps already succeeded, so failure here is logged but does not block anything downstream.' } }];"
+      }
+    },
+    {
+      "id": "noop-done",
+      "name": "Done",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [ 1920, 200 ],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Contact Form Submitted": {
+      "main": [ [ { "node": "Validate Submission", "type": "main", "index": 0 } ] ]
+    },
+    "Validate Submission": {
+      "main": [ [ { "node": "Is Submission Valid?", "type": "main", "index": 0 } ] ]
+    },
+    "Is Submission Valid?": {
+      "main": [
+        [ { "node": "Mock: Query Google Sheet", "type": "main", "index": 0 } ],
+        [ { "node": "Log Invalid Submission", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Log Invalid Submission": {
+      "main": [ [ { "node": "Mock: Slack Alert (Bad Submission)", "type": "main", "index": 0 } ] ]
+    },
+    "Mock: Query Google Sheet": {
+      "main": [ [ { "node": "Already In Sheet?", "type": "main", "index": 0 } ] ]
+    },
+    "Already In Sheet?": {
+      "main": [
+        [ { "node": "Skip: Duplicate Contact", "type": "main", "index": 0 } ],
+        [ { "node": "Mock: Add Row to Sheet", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Mock: Add Row to Sheet": {
+      "main": [
+        [ { "node": "Merge Sheet Branches", "type": "main", "index": 0 } ],
+        [ { "node": "Log Sheet Write Failure", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Log Sheet Write Failure": {
+      "main": [ [ { "node": "Merge Sheet Branches", "type": "main", "index": 0 } ] ]
+    },
+    "Skip: Duplicate Contact": {
+      "main": [ [ { "node": "Merge Sheet Branches", "type": "main", "index": 1 } ] ]
+    },
+    "Merge Sheet Branches": {
+      "main": [ [ { "node": "Mock: Send Welcome Email", "type": "main", "index": 0 } ] ]
+    },
+    "Mock: Send Welcome Email": {
+      "main": [
+        [ { "node": "Merge Email Branches", "type": "main", "index": 0 } ],
+        [ { "node": "Log Email Failure", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Log Email Failure": {
+      "main": [ [ { "node": "Merge Email Branches", "type": "main", "index": 1 } ] ]
+    },
+    "Merge Email Branches": {
+      "main": [ [ { "node": "Mock: Post to Team Slack", "type": "main", "index": 0 } ] ]
+    },
+    "Mock: Post to Team Slack": {
+      "main": [
+        [ { "node": "Done", "type": "main", "index": 0 } ],
+        [ { "node": "Log Slack Failure", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Log Slack Failure": {
+      "main": [ [ { "node": "Done", "type": "main", "index": 0 } ] ]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "instanceId": "mock-assessment-workflow-1" }
+}

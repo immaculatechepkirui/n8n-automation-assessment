@@ -1,0 +1,321 @@
+{
+  "name": "Lead Intake (Web/Gmail/WhatsApp) → Score → Route",
+  "nodes": [
+    {
+      "id": "trigger-web",
+      "name": "Web Form Lead (Webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [ -1400, 0 ],
+      "parameters": { "httpMethod": "POST", "path": "web-lead", "responseMode": "onReceived", "options": {} }
+    },
+    {
+      "id": "trigger-gmail-poll",
+      "name": "Gmail Inbox Poll (Schedule)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [ -1400, 260 ],
+      "parameters": { "rule": { "interval": [ { "field": "minutes", "minutesInterval": 15 } ] } }
+    },
+    {
+      "id": "code-mock-gmail-fetch",
+      "name": "Mock: Fetch Unread Gmail Leads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ -1160, 260 ],
+      "parameters": {
+        "jsCode": "// Static mock standing in for a Gmail 'search unread in Leads label' call.\nconst mockInbox = [\n  {\n    from: 'John Kariuki <john.kariuki@acmecorp.com>',\n    subject: 'Interested in your product',\n    body: 'Hi, we are a 250 person logistics company, would love a demo.',\n    receivedAt: '2026-07-06T09:12:00Z'\n  },\n  {\n    from: 'no-reply@newsletter-something.com',\n    subject: 'Weekly digest',\n    body: 'This is a newsletter, not a lead.',\n    receivedAt: '2026-07-06T08:00:00Z'\n  }\n];\n\nreturn mockInbox.map(m => ({ json: m }));"
+      }
+    },
+    {
+      "id": "trigger-whatsapp",
+      "name": "WhatsApp Lead (Webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [ -1400, 520 ],
+      "parameters": { "httpMethod": "POST", "path": "whatsapp-lead", "responseMode": "onReceived", "options": {} }
+    },
+    {
+      "id": "code-normalize-web",
+      "name": "Normalize: Web Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ -1160, 0 ],
+      "parameters": {
+        "jsCode": "const mock = {\n  name: 'Wanjiku Ndegwa',\n  email: 'wanjiku.ndegwa@fintechco.io',\n  company: 'FintechCo',\n  companySize: 480,\n  industry: 'fintech',\n  message: 'Looking for a plan for our whole team.'\n};\nconst input = ($json.body && Object.keys($json.body).length) ? $json.body : mock;\n\nreturn [{\n  json: {\n    source: 'web_form',\n    name: input.name || '',\n    email: (input.email || '').toLowerCase(),\n    phone: input.phone || '',\n    company: input.company || '',\n    companySize: input.companySize ?? null,\n    industry: (input.industry || '').toLowerCase(),\n    rawMessage: input.message || '',\n    receivedAt: new Date().toISOString()\n  }\n}];"
+      }
+    },
+    {
+      "id": "code-normalize-gmail",
+      "name": "Normalize: Gmail Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ -920, 260 ],
+      "parameters": {
+        "jsCode": "// Filter out obvious non-leads (newsletters, no-reply senders) then extract\n// loose structured fields from free-text email body with simple regex heuristics.\nconst fromRaw = $json.from || '';\nconst body = $json.body || '';\n\nconst isLikelyNotALead = /no-reply|newsletter|unsubscribe/i.test(fromRaw) || /newsletter/i.test($json.subject || '');\nif (isLikelyNotALead) {\n  return [{ json: { source: 'gmail', skip: true, reason: 'Filtered as non-lead (newsletter/no-reply sender)', raw: $json } }];\n}\n\nconst emailMatch = fromRaw.match(/<([^>]+)>/);\nconst email = emailMatch ? emailMatch[1].toLowerCase() : (fromRaw.includes('@') ? fromRaw.toLowerCase() : '');\nconst name = fromRaw.replace(/<[^>]+>/, '').trim();\n\nconst sizeMatch = body.match(/(\\d{1,6})\\s*(?:person|people|employees)/i);\nconst companySize = sizeMatch ? parseInt(sizeMatch[1], 10) : null;\n\nconst companyGuess = email.includes('@') ? email.split('@')[1].split('.')[0] : '';\n\nreturn [{\n  json: {\n    source: 'gmail',\n    skip: false,\n    name,\n    email,\n    phone: '',\n    company: companyGuess,\n    companySize,\n    industry: '',\n    rawMessage: body,\n    receivedAt: $json.receivedAt || new Date().toISOString()\n  }\n}];"
+      }
+    },
+    {
+      "id": "if-gmail-skip",
+      "name": "Gmail: Is It Actually A Lead?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [ -680, 260 ],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            { "leftValue": "={{$json.skip}}", "rightValue": true, "operator": { "type": "boolean", "operation": "true" } }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "code-normalize-whatsapp",
+      "name": "Normalize: WhatsApp Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ -1160, 520 ],
+      "parameters": {
+        "jsCode": "// WhatsApp messages are pure free text with no structured fields at all —\n// this is the messiest of the three sources.\nconst mock = {\n  from: '+254712345678',\n  profileName: 'David M',\n  text: 'Hi we are David from a small logistics startup, about 15 people, interested in pricing'\n};\nconst input = ($json.body && Object.keys($json.body).length) ? $json.body : mock;\nconst text = input.text || '';\n\nconst sizeMatch = text.match(/(\\d{1,5})\\s*people/i);\nconst companySize = sizeMatch ? parseInt(sizeMatch[1], 10) : null;\n\nconst industryKeywords = ['logistics','fintech','healthcare','retail','manufacturing','education','saas'];\nconst industryFound = industryKeywords.find(k => text.toLowerCase().includes(k)) || '';\n\nreturn [{\n  json: {\n    source: 'whatsapp',\n    name: input.profileName || 'Unknown (WhatsApp)',\n    email: '',\n    phone: input.from || '',\n    company: '',\n    companySize,\n    industry: industryFound,\n    rawMessage: text,\n    receivedAt: new Date().toISOString(),\n    note: 'No email captured from WhatsApp — routed to a manual-contact queue if categorized hot/warm.'\n  }\n}];"
+      }
+    },
+    {
+      "id": "merge-sources",
+      "name": "Merge All Sources",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [ -440, 260 ],
+      "parameters": { "mode": "combine", "combinationMode": "multiplex" }
+    },
+    {
+      "id": "code-validate-lead",
+      "name": "Validate Lead Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ -200, 260 ],
+      "parameters": {
+        "jsCode": "const errors = [];\nif (!$json.name) errors.push('Missing name');\nif (!$json.email && !$json.phone) errors.push('No email AND no phone — cannot contact this lead at all');\n\nreturn [{ json: { ...$json, isValid: errors.length === 0, validationErrors: errors } }];"
+      }
+    },
+    {
+      "id": "if-lead-valid",
+      "name": "Is Lead Contactable?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [ 40, 260 ],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            { "leftValue": "={{$json.isValid}}", "rightValue": true, "operator": { "type": "boolean", "operation": "true" } }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "code-log-uncontactable",
+      "name": "Log: Uncontactable Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 300, 460 ],
+      "parameters": {
+        "jsCode": "console.log('SLACK #leads-errors:', `⚠️ Dropped lead from ${$json.source}: ${$json.validationErrors.join(', ')}`);\nreturn [{ json: { ...$json, level: 'ERROR', stage: 'validation' } }];"
+      }
+    },
+    {
+      "id": "code-check-existing-client",
+      "name": "Mock: Check Existing Client List",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 300, 160 ],
+      "parameters": {
+        "jsCode": "const existingClients = [\n  { email: 'brian.mwangi@acmecorp.com', company: 'acmecorp' },\n  { email: 'grace@bigretailer.com', company: 'bigretailer' }\n];\n\nconst domain = $json.email ? $json.email.split('@')[1] : '';\nconst match = existingClients.find(c => c.email === $json.email || (domain && c.company === domain.split('.')[0]));\n\nreturn [{ json: { ...$json, isExistingClient: !!match } }];"
+      }
+    },
+    {
+      "id": "if-existing-client",
+      "name": "Already A Client?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [ 560, 160 ],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            { "leftValue": "={{$json.isExistingClient}}", "rightValue": true, "operator": { "type": "boolean", "operation": "true" } }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "code-existing-client-route",
+      "name": "Route: Notify Account Manager",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 800, 40 ],
+      "parameters": {
+        "jsCode": "console.log('SLACK #existing-clients:', `${$json.name} (existing client) reached out again via ${$json.source} — routed to their account manager instead of the scoring pipeline.`);\nreturn [{ json: { ...$json, routedTo: 'account_manager' } }];"
+      }
+    },
+    {
+      "id": "code-score-lead",
+      "name": "Score Lead (Size + Industry)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 800, 280 ],
+      "parameters": {
+        "jsCode": "// Scoring model: company size (0-60 pts) + industry fit (0-40 pts).\n// Missing/malformed data degrades gracefully to a conservative low score\n// rather than crashing or defaulting to 'hot'.\nconst highValueIndustries = ['fintech', 'healthcare', 'saas'];\nconst midValueIndustries = ['logistics', 'retail', 'manufacturing'];\n\nlet sizeScore = 0;\nconst size = $json.companySize;\nif (typeof size === 'number' && size > 0) {\n  if (size >= 200) sizeScore = 60;\n  else if (size >= 50) sizeScore = 40;\n  else if (size >= 10) sizeScore = 20;\n  else sizeScore = 10;\n} else {\n  sizeScore = 5; // unknown size — don't assume big, don't assume zero\n}\n\nlet industryScore = 5; // unknown/unlisted industry gets a small baseline\nconst industry = ($json.industry || '').toLowerCase();\nif (highValueIndustries.includes(industry)) industryScore = 40;\nelse if (midValueIndustries.includes(industry)) industryScore = 25;\n\nconst score = sizeScore + industryScore;\n\nlet category;\nif (score >= 70) category = 'hot';\nelse if (score >= 35) category = 'warm';\nelse category = 'cold';\n\nreturn [{ json: { ...$json, sizeScore, industryScore, score, category } }];"
+      }
+    },
+    {
+      "id": "switch-category",
+      "name": "Categorize",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [ 1040, 280 ],
+      "parameters": {
+        "rules": {
+          "values": [
+            { "conditions": { "conditions": [ { "leftValue": "={{$json.category}}", "rightValue": "hot", "operator": { "type": "string", "operation": "equals" } } ] }, "outputKey": "hot" },
+            { "conditions": { "conditions": [ { "leftValue": "={{$json.category}}", "rightValue": "warm", "operator": { "type": "string", "operation": "equals" } } ] }, "outputKey": "warm" },
+            { "conditions": { "conditions": [ { "leftValue": "={{$json.category}}", "rightValue": "cold", "operator": { "type": "string", "operation": "equals" } } ] }, "outputKey": "cold" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "code-book-calendar",
+      "name": "Mock: Book Sales Calendar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 1300, 60 ],
+      "parameters": {
+        "onError": "continueErrorOutput",
+        "jsCode": "// Hot leads need a contact method to book a call.\nif (!$json.email && !$json.phone) {\n  throw new Error('Cannot auto-book: no email or phone on file (likely a WhatsApp lead with incomplete info)');\n}\n\nconst mockAvailableSlots = ['2026-07-08T10:00:00Z', '2026-07-08T14:00:00Z'];\nif (mockAvailableSlots.length === 0) {\n  throw new Error('No calendar slots available in the next 48h');\n}\n\nreturn [{ json: { ...$json, action: 'calendar_booked', bookedSlot: mockAvailableSlots[0] } }];"
+      }
+    },
+    {
+      "id": "code-calendar-fallback",
+      "name": "Fallback: Manual Booking Queue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 1540, 200 ],
+      "parameters": {
+        "jsCode": "console.log('SLACK #sales-hot-leads:', `🔥 Hot lead ${$json.name} could not be auto-booked (${$json.error?.message || 'no slots/contact info'}). Needs manual follow-up today.`);\nreturn [{ json: { ...$json, action: 'manual_booking_queue', level: 'WARN' } }];"
+      }
+    },
+    {
+      "id": "code-send-brochure",
+      "name": "Mock: Send Brochure Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 1300, 280 ],
+      "parameters": {
+        "onError": "continueErrorOutput",
+        "jsCode": "if (!$json.email) {\n  throw new Error('No email address to send brochure to (WhatsApp or malformed Gmail lead)');\n}\nreturn [{ json: { ...$json, action: 'brochure_emailed' } }];"
+      }
+    },
+    {
+      "id": "code-brochure-fallback",
+      "name": "Fallback: Flag For Manual Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 1540, 340 ],
+      "parameters": {
+        "jsCode": "console.log('SLACK #sales-warm-leads:', `Warm lead ${$json.name} has no email on file — needs manual outreach via phone/WhatsApp.`);\nreturn [{ json: { ...$json, action: 'flagged_manual_email', level: 'WARN' } }];"
+      }
+    },
+    {
+      "id": "code-add-drip",
+      "name": "Mock: Add To Drip List",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [ 1300, 480 ],
+      "parameters": {
+        "jsCode": "return [{ json: { ...$json, action: 'added_to_drip_list' } }];"
+      }
+    },
+    {
+      "id": "merge-final",
+      "name": "Merge All Outcomes",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [ 1780, 280 ],
+      "parameters": { "mode": "chooseBranch", "output": "input1", "numberInputs": 6 }
+    },
+    {
+      "id": "noop-done",
+      "name": "Done",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [ 2020, 280 ],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Web Form Lead (Webhook)": { "main": [ [ { "node": "Normalize: Web Lead", "type": "main", "index": 0 } ] ] },
+    "Normalize: Web Lead": { "main": [ [ { "node": "Merge All Sources", "type": "main", "index": 0 } ] ] },
+
+    "Gmail Inbox Poll (Schedule)": { "main": [ [ { "node": "Mock: Fetch Unread Gmail Leads", "type": "main", "index": 0 } ] ] },
+    "Mock: Fetch Unread Gmail Leads": { "main": [ [ { "node": "Normalize: Gmail Lead", "type": "main", "index": 0 } ] ] },
+    "Normalize: Gmail Lead": { "main": [ [ { "node": "Gmail: Is It Actually A Lead?", "type": "main", "index": 0 } ] ] },
+    "Gmail: Is It Actually A Lead?": {
+      "main": [
+        [],
+        [ { "node": "Merge All Sources", "type": "main", "index": 1 } ]
+      ]
+    },
+
+    "WhatsApp Lead (Webhook)": { "main": [ [ { "node": "Normalize: WhatsApp Lead", "type": "main", "index": 0 } ] ] },
+    "Normalize: WhatsApp Lead": { "main": [ [ { "node": "Merge All Sources", "type": "main", "index": 2 } ] ] },
+
+    "Merge All Sources": { "main": [ [ { "node": "Validate Lead Record", "type": "main", "index": 0 } ] ] },
+    "Validate Lead Record": { "main": [ [ { "node": "Is Lead Contactable?", "type": "main", "index": 0 } ] ] },
+    "Is Lead Contactable?": {
+      "main": [
+        [ { "node": "Mock: Check Existing Client List", "type": "main", "index": 0 } ],
+        [ { "node": "Log: Uncontactable Lead", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Mock: Check Existing Client List": { "main": [ [ { "node": "Already A Client?", "type": "main", "index": 0 } ] ] },
+    "Already A Client?": {
+      "main": [
+        [ { "node": "Route: Notify Account Manager", "type": "main", "index": 0 } ],
+        [ { "node": "Score Lead (Size + Industry)", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Score Lead (Size + Industry)": { "main": [ [ { "node": "Categorize", "type": "main", "index": 0 } ] ] },
+    "Categorize": {
+      "main": [
+        [ { "node": "Mock: Book Sales Calendar", "type": "main", "index": 0 } ],
+        [ { "node": "Mock: Send Brochure Email", "type": "main", "index": 0 } ],
+        [ { "node": "Mock: Add To Drip List", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Mock: Book Sales Calendar": {
+      "main": [
+        [ { "node": "Merge All Outcomes", "type": "main", "index": 0 } ],
+        [ { "node": "Fallback: Manual Booking Queue", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fallback: Manual Booking Queue": { "main": [ [ { "node": "Merge All Outcomes", "type": "main", "index": 1 } ] ] },
+    "Mock: Send Brochure Email": {
+      "main": [
+        [ { "node": "Merge All Outcomes", "type": "main", "index": 2 } ],
+        [ { "node": "Fallback: Flag For Manual Email", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fallback: Flag For Manual Email": { "main": [ [ { "node": "Merge All Outcomes", "type": "main", "index": 3 } ] ] },
+    "Mock: Add To Drip List": { "main": [ [ { "node": "Merge All Outcomes", "type": "main", "index": 4 } ] ] },
+    "Route: Notify Account Manager": { "main": [ [ { "node": "Merge All Outcomes", "type": "main", "index": 5 } ] ] },
+    "Merge All Outcomes": { "main": [ [ { "node": "Done", "type": "main", "index": 0 } ] ] }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "instanceId": "mock-assessment-workflow-2" }
+}
